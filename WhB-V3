@@ -1,0 +1,597 @@
+/**
+ * Tribal Wars (Divoké kmene) - Warehouse Balancer v3 (AdamWB)
+ * Vhodné pre GitHub / jsDelivr hosting.
+ */
+(() => {
+    "use strict";
+
+    const $ = window.jQuery;
+    const RES = ["wood", "stone", "iron"];
+    const STORAGE_KEY = "adamWB3_settings";
+
+    if (!$ || !window.game_data || !window.TribalWars || !$("#content_value").length) {
+        alert("Herné rozhranie Divokých kmeňov sa nenačítalo. Spusti skript priamo v hre.");
+        return;
+    }
+
+    const DEFAULT_CFG = {
+        reservePct: 25,     // % skladu, ktoré ostane odosielateľovi
+        fillPct: 90,        // Cieľové % skladu pre príjemcu
+        minSend: 1000,      // Minimálna celková zásielka
+        merchantCap: 1000,  // Kapacita jedného obchodníka
+        p1: 3000,           // Prioritný odosielateľ nad X bodov (zároveň max body príjemcu)
+        p2: 2000,           // Záložný odosielateľ nad X bodov
+        maxDist: 0,         // Max vzdialenosť v poliach (0 = bez obmedzenia)
+        delayMs: 350,       // Pauza medzi požiadavkami pri hromadnom odoslaní
+        ignorePoints: false // Ak true, nerozlišuje body, len kto má nad rezervu a kto pod cieľ
+    };
+
+    let cfg = { ...DEFAULT_CFG };
+    try {
+        const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+        cfg = { ...cfg, ...saved };
+    } catch (e) {}
+
+    let villages = [];
+    let planList = [];
+    let simState = [];
+    let isBusy = false;
+
+    const num = (x) => parseInt(String(x || "").replace(/[^\d]/g, ""), 10) || 0;
+    const fmt = (x) => Math.round(x || 0).toLocaleString("sk-SK");
+    const esc = (x) => String(x ?? "").replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+    const sumRes = (o) => RES.reduce((n, r) => n + (o[r] || 0), 0);
+
+    const parseCoords = (name) => {
+        const m = String(name).match(/\((\d+)\|(\d+)\)/) || String(name).match(/(\d+)\|(\d+)/);
+        return m ? { x: +m[1], y: +m[2] } : { x: 0, y: 0 };
+    };
+
+    const dist = (a, b) => {
+        const c1 = parseCoords(a.name);
+        const c2 = parseCoords(b.name);
+        return Math.round(Math.hypot(c1.x - c2.x, c1.y - c2.y) * 10) / 10;
+    };
+
+    const buildUrl = (mode, extra = "") => {
+        let u = `game.php?screen=overview_villages&mode=${mode}&page=-1${extra}`;
+        if (game_data.player && game_data.player.sitter > 0) {
+            u += `&t=${game_data.player.id}`;
+        }
+        return u;
+    };
+
+    const clearUI = () => $("#aw-root, #aw-loading, #aw-error").remove();
+
+    const showError = (err) => {
+        clearUI();
+        const msg = err && err.message ? err.message : String(err);
+        $("#content_value").prepend(
+            `<div id="aw-error" style="padding:12px;margin:10px 0;background:#9e2a2b;color:#fff;border-radius:4px;">
+                <b>Vyrovnávač skladov – Chyba:</b> ${esc(msg)}
+            </div>`
+        );
+        console.error("[AdamWB3]", err);
+    };
+
+    /**
+     * Načíta prichádzajúce suroviny z prehľadu obchodníkov (type=inc).
+     * Bezpečnejší parser, ktorý nezdvojuje hodnoty zo spoločnej bunky.
+     */
+    function fetchIncoming() {
+        return $.get(buildUrl("trader", "&type=inc")).then((html) => {
+            const incoming = {};
+            const $doc = $(html);
+            const $rows = $doc.find("#trades_table tr").slice(1);
+
+            $rows.each(function () {
+                const $tr = $(this);
+                const tds = $tr.children("td");
+                if (tds.length < 4) return;
+
+                // Cieľová dedina je spravidla v odkaze obsahujúcom village=ID (v 3. alebo 4. stĺpci)
+                let targetId = null;
+                $tr.find('a[href*="village="], a[href*="info_village"]').each(function () {
+                    const href = this.getAttribute("href") || "";
+                    const m = href.match(/[?&](?:village|id)=(\d+)/);
+                    if (m) targetId = m[1];
+                });
+                // V type=inc býva cieľová dedina posledný village link v stĺpci "Cieľ" (pred surovinami)
+                if (!targetId) return;
+
+                const bucket = incoming[targetId] || (incoming[targetId] = { wood: 0, stone: 0, iron: 0 });
+
+                // Prejdeme všetky <span> alebo <div> s triedou suroviny a zoberieme iba číslo za/v ňom
+                $tr.find(".icon.header.wood, .icon.header.stone, .icon.header.iron, .res.wood, .res.stone, .res.iron, .wood, .stone, .iron").each(function () {
+                    const $el = $(this);
+                    const cls = $el.attr("class") || "";
+                    let text = $el.text().trim();
+
+                    // Ak ikona sama neobsahuje číslo (je to prázdny span pred textom), zober ďalší textový uzol
+                    if (!/\d/.test(text)) {
+                        const nextNode = this.nextSibling;
+                        if (nextNode && nextNode.nodeType === 3) {
+                            text = nextNode.textContent;
+                        } else if ($el.parent().children(".wood,.stone,.iron").length === 1) {
+                            text = $el.parent().text();
+                        }
+                    }
+
+                    const val = num(text);
+                    if (!val) return;
+
+                    RES.forEach((r) => {
+                        if (cls.includes(r)) {
+                            bucket[r] += val;
+                        }
+                    });
+                });
+            });
+            return incoming;
+        }, () => ({})); // Ak zlyhá načítanie transportov, pokračujeme s prázdnymi
+    }
+
+    /**
+     * Načíta dediny z prehľadu produkcie.
+     * Nepoužíva pevné indexy stĺpcov td.eq(3), ale automaticky ich deteguje.
+     */
+    function fetchVillages(incomingMap) {
+        villages = [];
+        return $.get(buildUrl("prod")).then((html) => {
+            const $doc = $(html);
+            const $table = $doc.find("#production_table");
+            const $rows = $table.length ? $table.find("tbody tr") : $doc.find(".quickedit-vn").closest("tr");
+
+            $rows.each(function () {
+                const $tr = $(this);
+                const $vn = $tr.find(".quickedit-vn").first();
+                if (!$vn.length) return;
+
+                const id = String($vn.data("id") || "");
+                if (!id) return;
+
+                const name = $vn.find(".quickedit-label").text().trim() || $vn.text().trim();
+                const tds = $tr.children("td");
+
+                let points = 0;
+                let wood = 0, stone = 0, iron = 0;
+                let warehouse = 0;
+                let merchants = 0;
+
+                tds.each(function (idx) {
+                    const $td = $(this);
+                    const rawText = $td.text().trim();
+
+                    // Stĺpec so surovinami obsahuje všetky 3 triedy .wood .stone .iron
+                    if ($td.find(".wood").length && $td.find(".stone").length && $td.find(".iron").length) {
+                        wood = num($td.find(".wood").text());
+                        stone = num($td.find(".stone").text());
+                        iron = num($td.find(".iron").text());
+                        return;
+                    }
+
+                    // Stĺpec s obchodníkmi má formát X/Y a zvyčajne odkaz na market
+                    if (/^\d+\s*\/\s*\d+$/.test(rawText) && $td.find('a[href*="market"]').length) {
+                        merchants = num(rawText.split("/")[0]);
+                        return;
+                    }
+
+                    // Ak nemá link na market, ale je to prvé X/Y s veľkými číslami -> sedliacky dvor, ignorujeme.
+                    // Obchodníci bez linku (napr. fallback):
+                    if (!merchants && /^\d+\s*\/\s*\d+$/.test(rawText)) {
+                        const parts = rawText.split("/").map(num);
+                        if (parts[1] <= 500) {
+                            merchants = parts[0];
+                            return;
+                        }
+                    }
+
+                    // Body: zvyčajne bunka s čisto číslom (môže mať bodku/medzeru) hneď za menom dediny
+                    if (idx === 1 || idx === 2) {
+                        const cleanNum = num(rawText);
+                        if (cleanNum > 0 && cleanNum <= 15000 && !rawText.includes("/")) {
+                            points = cleanNum;
+                            return;
+                        }
+                    }
+
+                    // Sklad: čisté číslo medzi 1000 a 500000 bez ikon a lomiek (za stĺpcom so surovinami)
+                    if (wood >= 0 && !warehouse && idx >= 3 && idx <= 6 && /^\d[\d.\s]*$/.test(rawText)) {
+                        const val = num(rawText);
+                        if (val >= 1000 && val <= 1000000) {
+                            warehouse = val;
+                        }
+                    }
+                });
+
+                if (warehouse > 0) {
+                    villages.push({
+                        id, name, points, wood, stone, iron,
+                        warehouse, merchants,
+                        incoming: incomingMap[id] || { wood: 0, stone: 0, iron: 0 }
+                    });
+                }
+            });
+
+            if (!villages.length) {
+                throw new Error("Nenašli sa žiadne dediny. Skontroluj, či máš v prehľade produkcie aspoň jednu dedinu.");
+            }
+        });
+    }
+
+    /**
+     * Vylepšený plánovač: jedna zásobovacia dedina môže poslať suroviny viacerým cieľom,
+     * kým má voľné suroviny nad rezervu a voľných obchodníkov.
+     */
+    function buildPlan() {
+        planList = [];
+        simState = villages.map((v) => {
+            const goal = Math.floor(v.warehouse * cfg.fillPct / 100);
+            const keep = Math.floor(v.warehouse * cfg.reservePct / 100);
+            const have = {};
+            const need = {};
+            const avail = {};
+
+            RES.forEach((r) => {
+                have[r] = v[r] + (v.incoming[r] || 0);
+                need[r] = Math.max(0, goal - have[r]);
+                avail[r] = Math.max(0, v[r] - keep);
+            });
+
+            return {
+                v, goal, keep, have, need, avail,
+                tr: v.merchants,
+                sentCount: 0,
+                gotCount: 0,
+                sentTotal: 0,
+                gotTotal: 0
+            };
+        });
+
+        // Zoznam príjemcov: zoradení od najmenšej dediny (alebo podľa najväčšej potreby pri ignorePoints)
+        const targets = simState
+            .filter((t) => {
+                if (sumRes(t.need) < cfg.minSend) return false;
+                if (!cfg.ignorePoints && t.v.points > cfg.p1) return false;
+                return true;
+            })
+            .sort((a, b) => cfg.ignorePoints
+                ? (sumRes(b.need) - sumRes(a.need))
+                : (a.v.points - b.v.points));
+
+        targets.forEach((t) => {
+            // Na jedného príjemcu povolíme max 10 rôznych dodávateľov
+            for (let round = 0; round < 10; round++) {
+                const totalNeed = sumRes(t.need);
+                if (totalNeed < cfg.minSend) break;
+
+                let bestTier0 = null; // prioritní odosielatelia (> p1)
+                let bestTier1 = null; // záložní odosielatelia (> p2)
+
+                simState.forEach((s) => {
+                    if (s === t || s.tr <= 0) return;
+                    if (sumRes(s.avail) < cfg.minSend) return;
+
+                    if (!cfg.ignorePoints) {
+                        if (s.v.points <= t.v.points || s.v.points <= cfg.p2) return;
+                        // Ak už táto dedina v tomto kole dostáva pomoc, nenecháme ju posielať
+                        if (s.gotCount > 0) return;
+                    } else {
+                        if (s.gotCount > 0) return;
+                    }
+
+                    const d = dist(s.v, t.v);
+                    if (cfg.maxDist > 0 && d > cfg.maxDist) return;
+
+                    const cap = s.tr * cfg.merchantCap;
+                    // Binárne vyhľadávanie maximálneho faktora f (0..1), aby zásielka nepresiahla kapacitu obchodníkov
+                    const calcAmt = (f) => RES.reduce((n, r) => n + Math.min(s.avail[r], Math.floor(t.need[r] * f)), 0);
+                    let lo = 0, hi = 1;
+                    if (calcAmt(1) <= cap) {
+                        lo = 1;
+                    } else {
+                        for (let i = 0; i < 24; i++) {
+                            const mid = (lo + hi) / 2;
+                            if (calcAmt(mid) <= cap) lo = mid;
+                            else hi = mid;
+                        }
+                    }
+
+                    const q = {};
+                    RES.forEach((r) => {
+                        q[r] = Math.min(s.avail[r], Math.floor(t.need[r] * lo));
+                    });
+
+                    const tot = sumRes(q);
+                    if (tot < cfg.minSend) return;
+
+                    const candidate = { s, q, tot, d };
+                    const isPriority = cfg.ignorePoints || s.v.points > cfg.p1;
+                    const currBest = isPriority ? bestTier0 : bestTier1;
+
+                    // Uprednostníme väčšiu zásielku; pri rovnakom objeme bližšiu dedinu
+                    if (!currBest || tot > currBest.tot || (tot === currBest.tot && d < currBest.d)) {
+                        if (isPriority) bestTier0 = candidate;
+                        else bestTier1 = candidate;
+                    }
+                });
+
+                const best = bestTier0 || bestTier1;
+                if (!best) break;
+
+                const { s, q, tot, d } = best;
+                const trUsed = Math.ceil(tot / cfg.merchantCap);
+
+                RES.forEach((r) => {
+                    s.avail[r] -= q[r];
+                    t.need[r] -= q[r];
+                    t.have[r] += q[r];
+                });
+
+                s.tr -= trUsed;
+                s.sentCount++;
+                s.sentTotal += tot;
+                t.gotCount++;
+                t.gotTotal += tot;
+
+                planList.push({
+                    id: planList.length,
+                    source: s.v.id,
+                    target: t.v.id,
+                    sn: s.v.name,
+                    tn: t.v.name,
+                    sp: s.v.points,
+                    tp: t.v.points,
+                    d,
+                    wood: q.wood,
+                    stone: q.stone,
+                    iron: q.iron,
+                    tr: trUsed,
+                    total: tot,
+                    status: "pending" // pending | ok | err
+                });
+            }
+        });
+    }
+
+    function renderUI() {
+        clearUI();
+        const totalSent = planList.reduce((a, s) => a + s.total, 0);
+        const byTarget = {};
+        planList.forEach((s) => {
+            const p = byTarget[s.target] || (byTarget[s.target] = { wood: 0, stone: 0, iron: 0 });
+            RES.forEach((r) => { p[r] += s[r]; });
+        });
+
+        const inp = (id, val, min, max, w = 54) =>
+            `<input id="aw-${id}" type="number" min="${min}" max="${max}" value="${val}" style="width:${w}px;text-align:right">`;
+
+        let html = `
+        <div id="aw-root" style="background:#f4e4bc;border:2px solid #8c6b32;padding:12px;margin:10px 0;color:#222;border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,0.15)">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <h3 style="margin:0;">⚖️ Vyrovnávač skladov v3</h3>
+                <button id="aw-close" class="btn" style="cursor:pointer;">Zavrieť</button>
+            </div>
+            <p style="margin:4px 0;">
+                Dediny: <b>${villages.length}</b> |
+                Zásielky: <b>${planList.length}</b> |
+                Doplnené dediny: <b>${Object.keys(byTarget).length}</b> |
+                Celkom surovín: <b>${fmt(totalSent)}</b>
+            </p>
+            <div style="background:#e8d39f;padding:8px;border-radius:4px;margin:8px 0;font-size:12px;line-height:1.8;">
+                Rezerva odosielateľa: ${inp("r", cfg.reservePct, 0, 95)} % &nbsp;|&nbsp;
+                Cieľ príjemcu: ${inp("f", cfg.fillPct, 10, 100)} % &nbsp;|&nbsp;
+                Min. zásielka: ${inp("m", cfg.minSend, 0, 1e6, 66)} &nbsp;|&nbsp;
+                Kapacita obch.: ${inp("c", cfg.merchantCap, 100, 1e4, 58)} &nbsp;|&nbsp;
+                Max vzd.: ${inp("d", cfg.maxDist, 0, 1000, 48)}
+                <br>
+                Prioritný odosielateľ nad: ${inp("p1", cfg.p1, 0, 15000, 62)} b. &nbsp;|&nbsp;
+                Záložný nad: ${inp("p2", cfg.p2, 0, 15000, 62)} b. &nbsp;|&nbsp;
+                Pauza (ms): ${inp("dl", cfg.delayMs, 150, 5000, 54)} &nbsp;|&nbsp;
+                <label style="cursor:pointer;">
+                    <input id="aw-ign" type="checkbox" ${cfg.ignorePoints ? "checked" : ""}> Ignorovať body (čisto podľa skladov)
+                </label>
+                &nbsp;
+                <button id="aw-recalc" class="btn" style="cursor:pointer;">Prepočítať plán</button>
+            </div>
+
+            <div id="aw-progress" style="display:none;padding:8px;margin:8px 0;border:1px solid #8c6b32;background:#fff7e3;border-radius:4px;">
+                <b id="aw-status">Pripravujem...</b>
+                <div style="height:12px;background:#ddd;margin:6px 0;border-radius:3px;overflow:hidden;">
+                    <div id="aw-bar" style="height:12px;background:#2e7d32;width:0%;transition:width 0.2s;"></div>
+                </div>
+                <span id="aw-count">0 / ${planList.length}</span> &nbsp;|&nbsp;
+                <span id="aw-errors" style="color:#a33;font-weight:bold;">Chyby: 0</span>
+            </div>
+
+            <div style="margin:8px 0;display:flex;gap:8px;flex-wrap:wrap;">
+                <button id="aw-all" ${planList.length ? "" : "disabled"} style="background:#2e7d32;color:#fff;padding:8px 16px;font-weight:bold;border:none;border-radius:4px;cursor:pointer;">
+                    ODOSLAŤ VŠETKY (${planList.length})
+                </button>
+                <button id="aw-retry" style="display:none;background:#d97706;color:#fff;padding:8px 16px;font-weight:bold;border:none;border-radius:4px;cursor:pointer;">
+                    SKÚSIŤ ZNOVA CHYBNÉ
+                </button>
+            </div>
+
+            <div style="overflow-x:auto;max-height:420px;overflow-y:auto;">
+                <table class="vis" style="width:100%;min-width:780px;font-size:12px;">
+                    <thead>
+                        <tr>
+                            <th>Odosielateľ</th><th>Body</th>
+                            <th>Príjemca</th><th>Body</th>
+                            <th>Vzd.</th>
+                            <th>Drevo</th><th>Hlina</th><th>Železo</th>
+                            <th>Obch.</th><th>Stav</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+        `;
+
+        if (!planList.length) {
+            html += `<tr><td colspan="10" style="text-align:center;padding:12px;">Žiadne zásielky nie sú potrebné podľa aktuálnych nastavení.</td></tr>`;
+        } else {
+            planList.forEach((s, k) => {
+                html += `
+                <tr id="aw-row-${k}">
+                    <td>${esc(s.sn)}</td><td>${fmt(s.sp)}</td>
+                    <td>${esc(s.tn)}</td><td>${fmt(s.tp)}</td>
+                    <td>${s.d}</td>
+                    <td>${fmt(s.wood)}</td><td>${fmt(s.stone)}</td><td>${fmt(s.iron)}</td>
+                    <td>${s.tr}</td>
+                    <td class="aw-state"><button class="btn" data-aw="${k}">Odoslať</button></td>
+                </tr>`;
+            });
+        }
+
+        html += `
+                    </tbody>
+                </table>
+            </div>
+        </div>`;
+
+        $("#content_value").prepend(html);
+        bindEvents();
+    }
+
+    function sendOne(idx, done) {
+        const s = planList[idx];
+        const $st = $(`#aw-row-${idx} .aw-state`);
+        $st.text("Odosielam...");
+
+        TribalWars.post(
+            "market",
+            { ajaxaction: "map_send", village: s.source },
+            { target_id: s.target, wood: s.wood, stone: s.stone, iron: s.iron },
+            (resp) => {
+                if (resp && (resp.error || resp.success === false)) {
+                    const errMsg = resp.message || resp.error || "Server odmietol zásielku";
+                    s.status = "err";
+                    $st.html(`<span style="color:#a33;font-weight:bold;" title="${esc(errMsg)}">CHYBA</span>`);
+                    done(false, errMsg);
+                    return;
+                }
+                s.status = "ok";
+                $st.html(`<b style="color:green;">Odoslané ✓</b>`);
+                done(true);
+            },
+            () => {
+                s.status = "err";
+                $st.html(`<span style="color:#a33;font-weight:bold;">CHYBA</span>`);
+                done(false, "Sieťová chyba alebo server odmietol požiadavku");
+            }
+        );
+    }
+
+    function runBatch(indices) {
+        if (isBusy || !indices.length) return;
+        isBusy = true;
+
+        let ptr = 0, ok = 0, fail = 0;
+        $("#aw-all, #aw-retry, #aw-recalc, [data-aw]").prop("disabled", true);
+        $("#aw-progress").show();
+
+        const updateProgress = () => {
+            const doneCount = ok + fail;
+            $("#aw-count").text(`${doneCount} / ${indices.length}`);
+            $("#aw-errors").text(`Chyby: ${fail}`);
+            $("#aw-bar").css("width", `${Math.round((doneCount / indices.length) * 100)}%`);
+        };
+
+        const finish = () => {
+            isBusy = false;
+            $("#aw-recalc").prop("disabled", false);
+            if (fail > 0) {
+                $("#aw-status").text(`Hotovo s chybami. Odoslané: ${ok}, Chyby: ${fail}.`);
+                $("#aw-retry").show().prop("disabled", false);
+            } else {
+                $("#aw-status").text(`Všetky zásielky úspešne odoslané! (${ok})`);
+                $("#aw-retry").hide();
+            }
+        };
+
+        const step = () => {
+            if (ptr >= indices.length) {
+                finish();
+                return;
+            }
+            const k = indices[ptr++];
+            const s = planList[k];
+            $("#aw-status").text(`Odosielam: ${s.sn} → ${s.tn}`);
+
+            sendOne(k, (success) => {
+                if (success) ok++;
+                else fail++;
+                updateProgress();
+                setTimeout(step, cfg.delayMs);
+            });
+        };
+
+        step();
+    }
+
+    function bindEvents() {
+        $("#aw-close").on("click", clearUI);
+
+        $("#aw-recalc").on("click", () => {
+            if (isBusy) return;
+            const clamp = (id, a, b) => Math.max(a, Math.min(b, num($(`#aw-${id}`).val())));
+            cfg = {
+                reservePct: clamp("r", 0, 95),
+                fillPct: clamp("f", 10, 100),
+                minSend: clamp("m", 0, 1e6),
+                merchantCap: clamp("c", 100, 1e4) || 1000,
+                maxDist: clamp("d", 0, 1000),
+                p1: clamp("p1", 0, 15000),
+                p2: Math.min(clamp("p2", 0, 15000), clamp("p1", 0, 15000)),
+                delayMs: clamp("dl", 150, 5000),
+                ignorePoints: $("#aw-ign").is(":checked")
+            };
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg)); } catch (e) {}
+            start();
+        });
+
+        $("#aw-all").on("click", () => {
+            const pending = planList.filter((s) => s.status === "pending").map((s) => s.id);
+            if (!pending.length) return;
+            const total = pending.reduce((acc, idx) => acc + planList[idx].total, 0);
+            if (confirm(`Odoslať ${pending.length} zásielok (celkom ${fmt(total)} surovín)?`)) {
+                runBatch(pending);
+            }
+        });
+
+        $("#aw-retry").on("click", () => {
+            const failed = planList.filter((s) => s.status === "err").map((s) => s.id);
+            if (failed.length && confirm(`Skúsiť znova odoslať ${failed.length} chybných zásielok?`)) {
+                runBatch(failed);
+            }
+        });
+
+        $("#aw-root").on("click", "[data-aw]", function () {
+            if (isBusy) return;
+            const k = num($(this).attr("data-aw"));
+            const s = planList[k];
+            if (!s || !confirm(`Odoslať ${s.sn} → ${s.tn} (${fmt(s.total)} surovín)?`)) return;
+            $(this).prop("disabled", true);
+            sendOne(k, (ok, msg) => {
+                if (!ok) alert("Chyba pri odoslaní: " + msg);
+            });
+        });
+    }
+
+    function start() {
+        if (isBusy) return;
+        clearUI();
+        $("#content_value").prepend(`<div id="aw-loading" style="padding:12px;background:#f4e4bc;border:1px solid #8c6b32;">Načítavam dediny a prichádzajúce transporty...</div>`);
+        fetchIncoming()
+            .then((inc) => fetchVillages(inc))
+            .then(() => {
+                buildPlan();
+                renderUI();
+            })
+            .catch(showError);
+    }
+
+    start();
+})();
