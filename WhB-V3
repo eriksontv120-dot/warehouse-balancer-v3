@@ -98,19 +98,18 @@
       var iron = tile.querySelector('.miron'), store = tile.querySelector('.icon.ressources');
       var storeCol = store && store.closest('.production_column');
       var capacity = storeCol ? num(storeCol.textContent) : 0;
-      // Obchodníkov spoznáme podľa odkazu na trh alebo nadpisu; „x/y“ má aj sedliacky dvor.
-      var trade = null;
-      tile.querySelectorAll('.production_column').forEach(function (col) {
-        if (trade || !(col.querySelector('a[href*="screen=market"]') || /obchodn/i.test(col.textContent))) return;
-        trade = col.textContent.match(/(\d+)\s*\/\s*(\d+)/);
-      });
+      // Mobil ukazuje obchodníkov jedným číslom. Bez stĺpca (dedina bez trhu) = 0, teda nič neposiela.
+      var tradeCol = Array.prototype.filter.call(tile.querySelectorAll('.production_column'), function (col) {
+        return col.querySelector('.trader_img') || /obchodn/i.test(col.textContent);
+      })[0];
+      var trade = tradeCol ? tradeCol.textContent.match(/\d+/) : ['0'];
       if (!coord || !wood || !stone || !iron || !capacity || !trade) {
         throw layoutError('Neznáma štruktúra dlaždice: ' + name, tile);
       }
       list.push({
         id: label.dataset.id, name: name, x: +coord[1], y: +coord[2],
         wood: num(wood.textContent), stone: num(stone.textContent), iron: num(iron.textContent),
-        capacity: capacity, merchants: +trade[1], incoming: { wood: 0, stone: 0, iron: 0 }
+        capacity: capacity, merchants: +trade[0], incoming: { wood: 0, stone: 0, iron: 0 }
       });
     });
     return list;
