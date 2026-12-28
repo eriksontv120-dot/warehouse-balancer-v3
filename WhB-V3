@@ -10,16 +10,22 @@
 
   // ---------- výpočet (bez závislosti na stránke) ----------
 
-  // Spoločná hladina L: súčet min(L, strop dediny) = súčet zásob.
-  function level(total, caps) {
-    var sorted = caps.slice().sort(function (a, b) { return a - b; });
-    var left = total;
-    for (var i = 0; i < sorted.length; i++) {
-      var share = left / (sorted.length - i);
-      if (share <= sorted[i]) return share;
-      left -= sorted[i];
-    }
-    return Infinity; // zásob je viac než povoleného miesta
+  // Spoločná hladina v kusoch: menšie sklady sa naplnia po strop (maxFill),
+  // zvyšok sa rozdelí rovnako medzi väčšie. Pre každú surovinu zvlášť.
+  function levels(villages, maxFill) {
+    var caps = villages.map(function (v) { return v.capacity * maxFill; })
+      .sort(function (a, b) { return a - b; });
+    var out = {};
+    RES.forEach(function (r) {
+      var left = villages.reduce(function (s, v) { return s + v[r] + v.incoming[r]; }, 0);
+      out[r] = caps[caps.length - 1]; // zásob je viac než povoleného miesta
+      for (var i = 0; i < caps.length; i++) {
+        var share = left / (caps.length - i);
+        if (share <= caps[i]) { out[r] = share; break; }
+        left -= caps[i];
+      }
+    });
+    return out;
   }
 
   function distance(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
@@ -29,15 +35,13 @@
     var state = villages.map(function (v) {
       return { v: v, merchants: v.merchants, give: {}, need: {} };
     });
+    var level = levels(villages, opt.maxFill);
     RES.forEach(function (r) {
-      var caps = villages.map(function (v) { return v.capacity * opt.maxFill; });
-      var total = villages.reduce(function (s, v) { return s + v[r] + v.incoming[r]; }, 0);
-      var L = level(total, caps);
-      state.forEach(function (s, i) {
-        var target = Math.min(L, caps[i]);
+      state.forEach(function (s) {
+        var target = Math.min(level[r], s.v.capacity * opt.maxFill);
         var have = s.v[r] + s.v.incoming[r];
         // Suroviny na ceste sa ešte nedajú poslať ďalej.
-        s.give[r] = Math.max(0, Math.min(s.v[r] - opt.reserve, have - target));
+        s.give[r] = Math.max(0, Math.min(s.v[r] - s.v.capacity * opt.reserve, have - target));
         s.need[r] = Math.max(0, target - have);
       });
     });
@@ -176,7 +180,7 @@
     return count;
   }
 
-  var core = { level: level, plan: plan, parseProduction: parseProduction, parseIncoming: parseIncoming };
+  var core = { levels: levels, plan: plan, parseProduction: parseProduction, parseIncoming: parseIncoming };
   if (typeof module !== 'undefined' && module.exports) { module.exports = core; return; }
 
   // ---------- rozhranie ----------
@@ -220,7 +224,7 @@
     fields[key] = i;
   }
   field('maxFill', 'Max. zaplnenie skladu (%)', 95);
-  field('reserve', 'Nechať v dedine', 0);
+  field('reserve', 'Nechať v dedine (% skladu)', 20);
   field('maxDistance', 'Max. vzdialenosť', 100);
   field('merchantCapacity', 'Nosnosť obchodníka', 1000);
   var run = el('button', 'Načítať a vypočítať', box);
@@ -230,7 +234,7 @@
 
   run.addEventListener('click', function () {
     var opt = {
-      maxFill: Math.min(100, +fields.maxFill.value) / 100, reserve: +fields.reserve.value,
+      maxFill: Math.min(100, +fields.maxFill.value) / 100, reserve: Math.min(100, +fields.reserve.value) / 100,
       maxDistance: +fields.maxDistance.value, merchantCapacity: +fields.merchantCapacity.value
     };
     if (!(opt.merchantCapacity > 0)) { status.textContent = 'Zadaj nosnosť obchodníka.'; return; }
@@ -244,9 +248,12 @@
       return load('overview_villages&mode=trader&type=inc&group=0&page=-1');
     }).then(function (doc) {
       var n = parseIncoming(doc, villages);
-      var moves = plan(villages, opt);
+      var moves = plan(villages, opt), level = levels(villages, opt.maxFill);
       status.textContent = 'Dediny: ' + villages.length + ', započítané transporty na ceste: ' + n +
-        ', navrhnuté transporty: ' + moves.length + '.';
+        ', navrhnuté transporty: ' + moves.length + '. Cieľ na dedinu: ' + RES.map(function (r) {
+          var full = villages.filter(function (v) { return v.capacity * opt.maxFill <= level[r]; }).length;
+          return NAMES[r] + ' ' + fmt(level[r]) + ' (sklad na maxime: ' + full + ')';
+        }).join(', ') + '.';
       if (moves.length) render(moves);
     }).catch(function (e) {
       status.textContent = 'Chyba: ' + e.message;
