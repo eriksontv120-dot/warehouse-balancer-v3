@@ -10,15 +10,20 @@
 
   // ---------- výpočet (bez závislosti na stránke) ----------
 
-  // Spoločná hladina v kusoch: menšie sklady sa naplnia po strop (maxFill),
-  // zvyšok sa rozdelí rovnako medzi väčšie. Pre každú surovinu zvlášť.
-  function levels(villages, maxFill) {
-    var caps = villages.map(function (v) { return v.capacity * maxFill; })
+  function isSmall(v, opt) { return v.points <= opt.smallPoints; }
+
+  // Malé dediny (podľa bodov) majú cieľ po strop skladu. Zvyšok sa rozdelí medzi väčšie
+  // na rovnaké kusy; kde sa toľko nezmestí, tam po strop. Pre každú surovinu zvlášť.
+  function levels(villages, opt) {
+    var caps = villages.filter(function (v) { return !isSmall(v, opt); })
+      .map(function (v) { return v.capacity * opt.maxFill; })
       .sort(function (a, b) { return a - b; });
     var out = {};
     RES.forEach(function (r) {
-      var left = villages.reduce(function (s, v) { return s + v[r] + v.incoming[r]; }, 0);
-      out[r] = caps[caps.length - 1]; // zásob je viac než povoleného miesta
+      var left = Math.max(0, villages.reduce(function (s, v) {
+        return s + v[r] + v.incoming[r] - (isSmall(v, opt) ? v.capacity * opt.maxFill : 0);
+      }, 0));
+      out[r] = caps.length ? caps[caps.length - 1] : 0; // zásob je viac než povoleného miesta
       for (var i = 0; i < caps.length; i++) {
         var share = left / (caps.length - i);
         if (share <= caps[i]) { out[r] = share; break; }
@@ -35,10 +40,11 @@
     var state = villages.map(function (v) {
       return { v: v, merchants: v.merchants, give: {}, need: {} };
     });
-    var level = levels(villages, opt.maxFill);
+    var level = levels(villages, opt);
     RES.forEach(function (r) {
       state.forEach(function (s) {
-        var target = Math.min(level[r], s.v.capacity * opt.maxFill);
+        var cap = s.v.capacity * opt.maxFill;
+        var target = isSmall(s.v, opt) ? cap : Math.min(level[r], cap);
         var have = s.v[r] + s.v.incoming[r];
         // Suroviny na ceste sa ešte nedajú poslať ďalej.
         s.give[r] = Math.max(0, Math.min(s.v[r] - s.v.capacity * opt.reserve, have - target));
@@ -55,7 +61,12 @@
         if (d <= opt.maxDistance) pairs.push({ a: a, b: b, d: d });
       });
     });
-    pairs.sort(function (p, q) { return p.d - q.d; });
+    // Najprv malé dediny od najmenšej, potom ostatné; vždy od najbližšieho odosielateľa.
+    function rank(p) { return isSmall(p.b.v, opt) ? p.b.v.points : Infinity; }
+    pairs.sort(function (p, q) {
+      var a = rank(p), b = rank(q);
+      return a === b ? p.d - q.d : a - b;
+    });
 
     var out = [];
     pairs.forEach(function (p) {
@@ -97,6 +108,8 @@
       var label = tile.querySelector('.quickedit-vn[data-id]');
       if (!label) return;
       var name = label.textContent.replace(/\s+/g, ' ').trim();
+      var pointsEl = tile.querySelector('.points-header > span:last-child');
+      var points = pointsEl ? num(pointsEl.textContent) : 0;
       var coord = name.match(/\((\d{1,3})\|(\d{1,3})\)/);
       var wood = tile.querySelector('.mwood'), stone = tile.querySelector('.mstone');
       var iron = tile.querySelector('.miron'), store = tile.querySelector('.icon.ressources');
@@ -107,11 +120,11 @@
         return col.querySelector('.trader_img') || /obchodn/i.test(col.textContent);
       })[0];
       var trade = tradeCol ? tradeCol.textContent.match(/\d+/) : ['0'];
-      if (!coord || !wood || !stone || !iron || !capacity || !trade) {
+      if (!coord || !points || !wood || !stone || !iron || !capacity || !trade) {
         throw layoutError('Neznáma štruktúra dlaždice: ' + name, tile);
       }
       list.push({
-        id: label.dataset.id, name: name, x: +coord[1], y: +coord[2],
+        id: label.dataset.id, name: name, x: +coord[1], y: +coord[2], points: points,
         wood: num(wood.textContent), stone: num(stone.textContent), iron: num(iron.textContent),
         capacity: capacity, merchants: +trade[0], incoming: { wood: 0, stone: 0, iron: 0 }
       });
@@ -133,12 +146,13 @@
       var trade = cells.slice(idx + 1).map(function (c) {
         return c.textContent.trim().match(/^(\d+)\s*\/\s*(\d+)$/);
       }).filter(Boolean)[0]; // prvé „x/y“ za surovinami = obchodníci
+      var points = cells[idx - 1] ? num(cells[idx - 1].textContent) : 0;
       var capacity = cells[idx + 1] ? num(cells[idx + 1].textContent) : 0;
-      if (!coord || !stone || !iron || !trade || !capacity) {
+      if (!coord || !points || !stone || !iron || !trade || !capacity) {
         throw new Error('Neznáma štruktúra riadku: ' + label.textContent.trim());
       }
       list.push({
-        id: label.dataset.id, name: label.textContent.trim(), x: +coord[1], y: +coord[2],
+        id: label.dataset.id, name: label.textContent.trim(), x: +coord[1], y: +coord[2], points: points,
         wood: num(wood.textContent), stone: num(stone.textContent), iron: num(iron.textContent),
         capacity: capacity, merchants: +trade[1], incoming: { wood: 0, stone: 0, iron: 0 }
       });
@@ -225,6 +239,7 @@
   }
   field('maxFill', 'Max. zaplnenie skladu (%)', 95);
   field('reserve', 'Nechať v dedine (% skladu)', 20);
+  field('smallPoints', 'Prednostne naplniť dediny do (bodov)', 3000);
   field('maxDistance', 'Max. vzdialenosť', 100);
   field('merchantCapacity', 'Nosnosť obchodníka', 1000);
   var run = el('button', 'Načítať a vypočítať', box);
@@ -235,6 +250,7 @@
   run.addEventListener('click', function () {
     var opt = {
       maxFill: Math.min(100, +fields.maxFill.value) / 100, reserve: Math.min(100, +fields.reserve.value) / 100,
+      smallPoints: +fields.smallPoints.value,
       maxDistance: +fields.maxDistance.value, merchantCapacity: +fields.merchantCapacity.value
     };
     if (!(opt.merchantCapacity > 0)) { status.textContent = 'Zadaj nosnosť obchodníka.'; return; }
@@ -248,10 +264,12 @@
       return load('overview_villages&mode=trader&type=inc&group=0&page=-1');
     }).then(function (doc) {
       var n = parseIncoming(doc, villages);
-      var moves = plan(villages, opt), level = levels(villages, opt.maxFill);
+      var moves = plan(villages, opt), level = levels(villages, opt);
       status.textContent = 'Dediny: ' + villages.length + ', započítané transporty na ceste: ' + n +
-        ', navrhnuté transporty: ' + moves.length + '. Cieľ na dedinu: ' + RES.map(function (r) {
-          var full = villages.filter(function (v) { return v.capacity * opt.maxFill <= level[r]; }).length;
+        ', navrhnuté transporty: ' + moves.length + '. Malé dediny (plnia sa prvé, po maximum): ' +
+        villages.filter(function (v) { return isSmall(v, opt); }).length +
+        '. Cieľ na väčšiu dedinu: ' + RES.map(function (r) {
+          var full = villages.filter(function (v) { return !isSmall(v, opt) && v.capacity * opt.maxFill <= level[r]; }).length;
           return NAMES[r] + ' ' + fmt(level[r]) + ' (sklad na maxime: ' + full + ')';
         }).join(', ') + '.';
       if (moves.length) render(moves);
@@ -276,7 +294,7 @@
     var busy = false;
     moves.forEach(function (m) {
       var tr = el('tr', undefined, table);
-      [m.from.name, m.to.name, m.distance.toFixed(1)].concat(
+      [m.from.name, m.to.name + ' – ' + fmt(m.to.points) + ' b.', m.distance.toFixed(1)].concat(
         RES.map(function (r) { return fmt(m.res[r]); }), [m.merchants]
       ).forEach(function (t) { el('td', t, tr); });
       var b = el('button', 'Poslať', el('td', undefined, tr));
