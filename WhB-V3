@@ -79,7 +79,45 @@
 
   function num(text) { return parseInt(String(text).replace(/\D/g, ''), 10) || 0; }
 
+  // Chyba, ktorá so sebou nesie kus HTML, aby sa dal skript opraviť.
+  function layoutError(message, node) {
+    var e = new Error(message);
+    e.html = node ? node.outerHTML : '';
+    return e;
+  }
+
+  // Mobilná verzia: každá dedina je dlaždica, nie riadok tabuľky.
+  function parseProductionMobile(doc) {
+    var list = [];
+    doc.querySelectorAll('.overview-container-item').forEach(function (tile) {
+      var label = tile.querySelector('.quickedit-vn[data-id]');
+      if (!label) return;
+      var name = label.textContent.replace(/\s+/g, ' ').trim();
+      var coord = name.match(/\((\d{1,3})\|(\d{1,3})\)/);
+      var wood = tile.querySelector('.mwood'), stone = tile.querySelector('.mstone');
+      var iron = tile.querySelector('.miron'), store = tile.querySelector('.icon.ressources');
+      var storeCol = store && store.closest('.production_column');
+      var capacity = storeCol ? num(storeCol.textContent) : 0;
+      // Obchodníkov spoznáme podľa odkazu na trh alebo nadpisu; „x/y“ má aj sedliacky dvor.
+      var trade = null;
+      tile.querySelectorAll('.production_column').forEach(function (col) {
+        if (trade || !(col.querySelector('a[href*="screen=market"]') || /obchodn/i.test(col.textContent))) return;
+        trade = col.textContent.match(/(\d+)\s*\/\s*(\d+)/);
+      });
+      if (!coord || !wood || !stone || !iron || !capacity || !trade) {
+        throw layoutError('Neznáma štruktúra dlaždice: ' + name, tile);
+      }
+      list.push({
+        id: label.dataset.id, name: name, x: +coord[1], y: +coord[2],
+        wood: num(wood.textContent), stone: num(stone.textContent), iron: num(iron.textContent),
+        capacity: capacity, merchants: +trade[1], incoming: { wood: 0, stone: 0, iron: 0 }
+      });
+    });
+    return list;
+  }
+
   function parseProduction(doc) {
+    if (!doc.querySelector('#production_table')) return parseProductionMobile(doc);
     var list = [];
     doc.querySelectorAll('#production_table tr').forEach(function (tr) {
       var label = tr.querySelector('.quickedit-vn[data-id]');
@@ -107,6 +145,12 @@
 
   function parseIncoming(doc, villages) {
     var byId = {}, count = 0;
+    if (!doc.querySelector('#trades_table')) {
+      // Mobilné zobrazenie transportov ešte nepoznáme. Bez nich by sme posielali dvakrát, preto radšej stop.
+      var content = doc.querySelector('#paged_view_content');
+      if (content && /obchodníci:\s*0(?!\d)/i.test(content.textContent)) return 0;
+      throw layoutError('Na ceste sú transporty, ktoré skript v mobilnej verzii ešte nevie prečítať.', content);
+    }
     villages.forEach(function (v) { byId[v.id] = v; });
     doc.querySelectorAll('#trades_table tr').forEach(function (tr) {
       var icons = tr.querySelectorAll('.icon.wood, .icon.stone, .icon.iron');
@@ -163,7 +207,7 @@
   var box = el('div');
   box.id = 'vs-panel';
   box.className = 'vis';
-  box.style.cssText = 'margin:10px auto;padding:10px;max-width:950px;background:#f4e4bc;border:1px solid #7d510f';
+  box.style.cssText = 'overflow-x:auto;margin:10px auto;padding:10px;max-width:950px;background:#f4e4bc;border:1px solid #7d510f';
   var host = document.getElementById('contentContainer') || document.body;
   host.insertBefore(box, host.firstChild);
   el('h3', 'Vyrovnávač skladov', box);
@@ -205,7 +249,15 @@
       status.textContent = 'Dediny: ' + villages.length + ', započítané transporty na ceste: ' + n +
         ', navrhnuté transporty: ' + moves.length + '.';
       if (moves.length) render(moves);
-    }).catch(function (e) { status.textContent = 'Chyba: ' + e.message; })
+    }).catch(function (e) {
+      status.textContent = 'Chyba: ' + e.message;
+      if (!e.html) return;
+      el('p', 'Skopíruj tento text a pošli ho autorovi skriptu:', result);
+      var area = el('textarea', undefined, result);
+      area.style.cssText = 'width:95%;height:200px';
+      area.value = e.html.slice(0, 12000)
+        .replace(/([?&;](h|csrf)=)[0-9a-z]+/gi, '$1X').replace(/(name="h" value=")[^"]*/gi, '$1X');
+    })
       .then(function () { run.disabled = false; });
   });
 
